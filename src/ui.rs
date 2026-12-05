@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey;
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
-
-const MIN_OVERLAY_H: f32 = 96.0;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetMessageW, ShowWindow, MSG, SW_HIDE, SW_SHOWNOACTIVATE, WM_HOTKEY,
+};
 
 enum UiUpdate {
     Commit(String),
@@ -19,10 +19,14 @@ enum UiUpdate {
     Partial { open: String, tail: String },
 }
 
+fn wide_title() -> Vec<u16> {
+    "tiny-dictate-overlay\0".encode_utf16().collect()
+}
+
 pub fn run_overlay(models: Arc<Models>, langs: String, always_on: bool, cfg: AppConfig) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([cfg.width, MIN_OVERLAY_H])
+            .with_inner_size([cfg.width, cfg.max_height])
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -33,7 +37,7 @@ pub fn run_overlay(models: Arc<Models>, langs: String, always_on: bool, cfg: App
     let (mods, vk) = cfg.parse_win32_hotkey();
 
     eframe::run_native(
-        "tiny-dictate",
+        "tiny-dictate-overlay",
         options,
         Box::new(move |cc| {
             let toggle_flag = Arc::new(AtomicBool::new(false));
@@ -45,10 +49,15 @@ pub fn run_overlay(models: Arc<Models>, langs: String, always_on: bool, cfg: App
                 if RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, mods, vk) == 0 {
                     return;
                 }
+                let title = wide_title();
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                     if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_ID as usize {
                         flag_clone.store(true, Ordering::SeqCst);
+                        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+                        if !hwnd.is_null() {
+                            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        }
                         ctx_clone.request_repaint();
                     }
                 }
@@ -66,8 +75,10 @@ struct DictateApp {
     toggle_flag: Arc<AtomicBool>,
     is_recording: bool,
     always_on: bool,
-    current_height: f32,
+    positioned: bool,
     last_speech_at: Instant,
+    last_commit_at: Option<Instant>,
+    turn_started_at: Option<Instant>,
     committed_text: String,
     open_text: String,
     tail_text: String,
@@ -84,8 +95,10 @@ impl DictateApp {
             toggle_flag,
             is_recording: false,
             always_on,
-            current_height: MIN_OVERLAY_H,
+            positioned: false,
             last_speech_at: Instant::now(),
+            last_commit_at: None,
+            turn_started_at: None,
             committed_text: String::new(),
             open_text: String::new(),
             tail_text: String::new(),
@@ -97,13 +110,15 @@ impl DictateApp {
         }
         app
     }
+
     fn start_listening(&mut self) {
         if self.is_recording { return; }
         self.committed_text.clear();
         self.open_text.clear();
         self.tail_text.clear();
-        self.current_height = MIN_OVERLAY_H;
         self.last_speech_at = Instant::now();
+        self.last_commit_at = None;
+        self.turn_started_at = None;
 
         let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<f32>>();
         let (ui_tx, ui_rx) = mpsc::channel::<UiUpdate>();
@@ -149,7 +164,8 @@ impl DictateApp {
         }
         self.open_text.clear();
         self.tail_text.clear();
-        self.current_height = MIN_OVERLAY_H;
+        self.last_commit_at = None;
+        self.turn_started_at = None;
     }
 }
 
@@ -160,19 +176,43 @@ impl eframe::App for DictateApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.toggle_flag.swap(false, Ordering::SeqCst) {
-            if self.is_recording { self.stop_listening(); } else { self.start_listening(); }
+            if self.is_recording {
+                self.stop_listening();
+            } else {
+                self.start_listening();
+            }
         }
 
         let mut text_to_inject = String::new();
         if let Some(rx) = &self.ui_rx {
             while let Ok(msg) = rx.try_recv() {
-                self.last_speech_at = Instant::now();
+                let now = Instant::now();
+                self.last_speech_at = now;
                 match msg {
                     UiUpdate::Commit(chunk) => {
-                        self.committed_text.push_str(&chunk);
+                        let speech_start = self.turn_started_at.unwrap_or(now);
+                        let silence_gap = self
+                            .last_commit_at
+                            .map(|prev| speech_start.saturating_duration_since(prev).as_secs_f32())
+                            .unwrap_or(0.0);
+
+                        let need_para = self.cfg.paragraph_pause_sec > 0.0
+                            && silence_gap >= self.cfg.paragraph_pause_sec
+                            && !self.committed_text.is_empty()
+                            && !self.committed_text.ends_with("\n\n");
+
+                        let formatted_chunk = if need_para {
+                            format!("\n\n{}", chunk.trim_start())
+                        } else {
+                            chunk
+                        };
+
+                        self.committed_text.push_str(&formatted_chunk);
                         self.open_text.clear();
                         self.tail_text.clear();
-                        text_to_inject.push_str(&chunk);
+                        self.last_commit_at = Some(now);
+                        self.turn_started_at = None;
+                        text_to_inject.push_str(&formatted_chunk);
                     }
                     UiUpdate::Replace(full) => {
                         self.committed_text = full;
@@ -181,6 +221,9 @@ impl eframe::App for DictateApp {
                     }
                     UiUpdate::Partial { open, tail } => {
                         if !open.is_empty() || !tail.is_empty() {
+                            if self.turn_started_at.is_none() {
+                                self.turn_started_at = Some(now);
+                            }
                             self.open_text = open;
                             self.tail_text = tail;
                         }
@@ -201,9 +244,23 @@ impl eframe::App for DictateApp {
         }
 
         if !self.is_recording && !self.always_on {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(-10000.0, -10000.0)));
-            ctx.request_repaint_after(Duration::from_millis(100));
+            unsafe {
+                let title = wide_title();
+                let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            self.positioned = false;
             return;
+        }
+
+        if !self.positioned {
+            if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
+                let (x, y) = self.cfg.calc_window_pos(monitor.x, monitor.y, self.cfg.max_height);
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                self.positioned = true;
+            }
         }
 
         let is_actively_speaking = !self.open_text.is_empty() || !self.tail_text.is_empty() || silence_elapsed < 0.8;
@@ -213,68 +270,70 @@ impl eframe::App for DictateApp {
             egui::Color32::from_rgb(245, 158, 11)
         };
 
-        let chrome_h = if !self.always_on && self.cfg.silence_timeout_sec > 0.0 { 68.0 } else { 52.0 };
+        let is_top = self.cfg.position.trim().to_lowercase().starts_with("top");
+        let chrome_h = if !self.always_on && self.cfg.silence_timeout_sec > 0.0 { 74.0 } else { 56.0 };
         let max_scroll_h = (self.cfg.max_height - chrome_h).max(40.0);
-        let mut measured_content_h = 24.0;
+        let anchor = if is_top { egui::Align2::CENTER_TOP } else { egui::Align2::CENTER_BOTTOM };
 
-        egui::CentralPanel::default()
-            .frame(
+        egui::Area::new(egui::Id::new("dictate_card"))
+            .anchor(anchor, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgba_unmultiplied(15, 18, 24, 246))
                     .rounding(16.0)
                     .stroke(egui::Stroke::new(2.0_f32, accent_color))
-                    .inner_margin(14.0),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(accent_color, "●");
-                    let status = if is_actively_speaking { "Слушаю..." } else { "Пауза (авто-скрытие)..." };
-                    ui.label(egui::RichText::new(status).strong().small().color(accent_color));
-                    ui.label(egui::RichText::new(format!("• {}", self.cfg.hotkey)).small().color(egui::Color32::from_rgb(130, 145, 170)));
+                    .inner_margin(14.0)
+                    .show(ui, |ui| {
+                        ui.set_width(self.cfg.width - 32.0);
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Скрыть").clicked() {
-                            self.stop_listening();
+                        ui.horizontal(|ui| {
+                            ui.colored_label(accent_color, "●");
+                            let status = if is_actively_speaking { "Слушаю..." } else { "Пауза (авто-скрытие)..." };
+                            ui.label(egui::RichText::new(status).strong().small().color(accent_color));
+                            ui.label(egui::RichText::new(format!("• {}", self.cfg.hotkey)).small().color(egui::Color32::from_rgb(130, 145, 170)));
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Скрыть").clicked() {
+                                    self.stop_listening();
+                                }
+                            });
+                        });
+
+                        ui.add_space(6.0);
+
+                        let mut job = egui::text::LayoutJob::default();
+                        job.wrap.max_width = self.cfg.width - 40.0;
+                        let font = egui::FontId::proportional(16.5);
+
+                        if self.committed_text.is_empty() && self.open_text.is_empty() && self.tail_text.is_empty() {
+                            job.append("Начинайте говорить...", 0.0, egui::TextFormat { font_id: font, color: egui::Color32::from_rgb(150, 165, 190), italics: true, ..Default::default() });
+                        } else {
+                            if !self.committed_text.is_empty() {
+                                job.append(&self.committed_text, 0.0, egui::TextFormat { font_id: font.clone(), color: egui::Color32::WHITE, ..Default::default() });
+                            }
+                            if !self.open_text.is_empty() {
+                                job.append(&self.open_text, 0.0, egui::TextFormat { font_id: font.clone(), color: egui::Color32::from_rgb(56, 189, 248), ..Default::default() });
+                            }
+                            if !self.tail_text.is_empty() {
+                                job.append(&self.tail_text, 0.0, egui::TextFormat { font_id: font, color: egui::Color32::from_rgb(251, 191, 36), italics: true, ..Default::default() });
+                            }
+                        }
+
+                        egui::ScrollArea::vertical()
+                            .max_height(max_scroll_h)
+                            .auto_shrink([false, true])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(job).wrap());
+                            });
+
+                        if !self.always_on && self.cfg.silence_timeout_sec > 0.0 {
+                            ui.add_space(6.0);
+                            let progress = (1.0 - (silence_elapsed / self.cfg.silence_timeout_sec)).clamp(0.0, 1.0);
+                            ui.add(egui::ProgressBar::new(progress).desired_height(3.0).fill(accent_color));
                         }
                     });
-                });
-
-                ui.add_space(6.0);
-
-                egui::ScrollArea::vertical()
-                    .max_height(max_scroll_h)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        let resp = ui.horizontal_wrapped(|ui| {
-                            if self.committed_text.is_empty() && self.open_text.is_empty() && self.tail_text.is_empty() {
-                                ui.label(egui::RichText::new("Начинайте говорить...").italics().size(16.0).color(egui::Color32::from_rgb(150, 165, 190)));
-                            } else {
-                                ui.label(egui::RichText::new(&self.committed_text).size(16.5).strong().color(egui::Color32::WHITE));
-                                ui.label(egui::RichText::new(&self.open_text).size(16.5).color(egui::Color32::from_rgb(56, 189, 248)));
-                                ui.label(egui::RichText::new(&self.tail_text).size(16.5).italics().color(egui::Color32::from_rgb(251, 191, 36)));
-                            }
-                        });
-                        measured_content_h = resp.response.rect.height();
-                    });
-
-                if !self.always_on && self.cfg.silence_timeout_sec > 0.0 {
-                    ui.add_space(6.0);
-                    let progress = (1.0 - (silence_elapsed / self.cfg.silence_timeout_sec)).clamp(0.0, 1.0);
-                    ui.add(egui::ProgressBar::new(progress).desired_height(3.0).fill(accent_color));
-                }
             });
-
-        // Динамический пересчет высоты окна и синхронный сдвиг позиции (чтобы плашка росла вверх от нижнего края)
-        let target_h = (measured_content_h + chrome_h + 6.0).clamp(MIN_OVERLAY_H, self.cfg.max_height);
-        if (target_h - self.current_height).abs() > 1.5 {
-            self.current_height = target_h;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(self.cfg.width, self.current_height)));
-        }
-
-        if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
-            let (x, y) = self.cfg.calc_window_pos(monitor.x, monitor.y, self.current_height);
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
-        }
 
         ctx.request_repaint_after(Duration::from_millis(16));
     }

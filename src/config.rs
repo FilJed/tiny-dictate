@@ -13,6 +13,8 @@ pub struct AppConfig {
     pub hotkey: String,
     /// Через сколько секунд тишины автоматически завершить диктовку и скрыть окно (0 = не скрывать)
     pub silence_timeout_sec: f32,
+    /// Пауза между фразами (в секундах), после которой в живой диктовке вставляется новый абзац (\n\n)
+    pub paragraph_pause_sec: f32,
     /// Позиция окна: "bottom-center", "top-center", "bottom-right", "top-right", "bottom-left", "top-left", "center"
     pub position: String,
     /// Ширина плашки в пикселях
@@ -30,6 +32,7 @@ impl Default for AppConfig {
         Self {
             hotkey: "Ctrl+Shift+Space".to_string(),
             silence_timeout_sec: 5.0,
+            paragraph_pause_sec: 2.5,
             position: "bottom-center".to_string(),
             width: 660.0,
             max_height: 320.0,

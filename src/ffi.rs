@@ -1,5 +1,7 @@
 use serde::Serialize;
 use std::fs;
+use std::io::Write;
+use std::time::Instant;
 use tinyasr::{Event, Files, Models as RawModels, Options, Session as RawSession, Transcription, Word, DEFAULT_BEAM};
 
 #[derive(Debug, Serialize, Clone)]
@@ -15,16 +17,26 @@ pub enum StreamEvent {
     Partial { open: String, tail: String },
 }
 
-/// Склеивает слова с учетом флага `join` (пробелы между словами, слитно для пунктуации и \n)
 pub fn format_words(words: &[Word], need_leading_space: bool) -> String {
     let mut out = String::new();
     for (i, w) in words.iter().enumerate() {
+        if w.text == "\n" || w.text == "\n\n" {
+            if !out.ends_with("\n\n") {
+                if out.ends_with('\n') {
+                    out.push('\n');
+                } else {
+                    out.push_str("\n\n");
+                }
+            }
+            continue;
+        }
+
         let add_space = if i == 0 {
             need_leading_space && !w.join
         } else {
             !w.join
         };
-        if add_space && !out.ends_with('\n') && !w.text.starts_with('\n') {
+        if add_space && !out.ends_with('\n') && !out.ends_with(' ') && !w.text.starts_with('\n') {
             out.push(' ');
         }
         out.push_str(&w.text);
@@ -55,11 +67,11 @@ impl Models {
         .map_err(|e| anyhow::anyhow!("Ошибка загрузки tinyasr: {}", e))?;
 
         if let Some(p_path) = para_path {
-            if let Ok(para_bytes) = fs::read(p_path) {
-                if let Err(e) = inner.set_para(Some(&para_bytes)) {
-                    eprintln!("Предупреждение (tinypar не загружен): {}", e);
-                }
-            }
+            let para_bytes = fs::read(p_path)
+                .map_err(|e| anyhow::anyhow!("Не удалось прочитать tinypar {}: {}", p_path, e))?;
+            inner
+                .set_para(Some(&para_bytes))
+                .map_err(|e| anyhow::anyhow!("Ошибка инициализации tinypar: {}", e))?;
         }
 
         inner.set_threads(threads);
@@ -75,11 +87,30 @@ impl Models {
     }
 
     pub fn transcribe_pcm(&self, pcm: &[f32], langs: &[&str]) -> Vec<WordToken> {
-        let iter = Transcription::new(&self.inner, pcm, langs, DEFAULT_BEAM);
+        let mut iter = Transcription::new(&self.inner, pcm, langs, DEFAULT_BEAM);
+        let total_dur = iter.duration().max(0.01);
+        let started = Instant::now();
         let mut tokens = Vec::new();
-        for chunk in iter {
+
+        while let Some(chunk) = iter.next() {
+            let pos = iter.position();
+            let pct = ((pos / total_dur) * 100.0).clamp(0.0, 100.0);
+            let elapsed = started.elapsed().as_secs_f32().max(0.01);
+            let speed = pos / elapsed;
+            eprint!("\rТранскрибация: {:5.1}% ({:.0}/{:.0} с | {:.1}x realtime)", pct, pos, total_dur, speed);
+            let _ = std::io::stderr().flush();
+
             for (i, w) in chunk.iter().enumerate() {
-                let prefix = if (!tokens.is_empty() || i > 0) && !w.join && !w.text.starts_with('\n') {
+                if w.text == "\n" || w.text == "\n\n" {
+                    tokens.push(WordToken {
+                        text: "\n\n".to_string(),
+                        start: w.start,
+                        end: w.end,
+                    });
+                    continue;
+                }
+                let prev_ends_nl = tokens.last().map_or(false, |t: &WordToken| t.text.ends_with('\n'));
+                let prefix = if (!tokens.is_empty() || i > 0) && !w.join && !prev_ends_nl {
                     " "
                 } else {
                     ""
@@ -91,6 +122,7 @@ impl Models {
                 });
             }
         }
+        eprintln!("\rТранскрибация: 100.0% (готово за {:.1} с)                    ", started.elapsed().as_secs_f32());
         tokens
     }
 }
