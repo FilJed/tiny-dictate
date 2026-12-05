@@ -1,0 +1,44 @@
+name: Build & Release Windows
+
+on:
+  push:
+    tags:
+      - 'v*' # Запуск при пуше любого тега вида v0.2.0
+
+permissions:
+  contents: write # Права на создание GitHub Release и загрузку файлов
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries (with AVX2)
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
+        run: cargo build --release
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/tiny-dictate
+          Copy-Item target/release/tiny-dictate.exe dist/tiny-dictate/
+          Copy-Item target/release/tiny-dictatew.exe dist/tiny-dictate/
+          Copy-Item -Recurse models dist/tiny-dictate/
+          Copy-Item README.md dist/tiny-dictate/
+          Compress-Archive -Path dist/tiny-dictate/* -DestinationPath tiny-dictate-windows-x64.zip
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: tiny-dictate-windows-x64.zip
+          generate_release_notes: true
+EOF
