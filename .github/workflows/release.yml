@@ -41,4 +41,4 @@ jobs:
         with:
           files: tiny-dictate-windows-x64.zip
           generate_release_notes: true
-EOF
+
