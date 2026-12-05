@@ -152,5 +152,3 @@ cargo build --release
 # License
 
 This project is licensed under the **GPL-3.0-or-later** license, in compliance with the underlying [`tinyasr`](https://github.com/dkaraush/tinyasr) engine.
-
-Would you like me to translate the **`PRD.md`** into English as well, or update the **`Cargo.toml`** so that both Windows MSVC (for GitHub Actions) and WSL MinGW builds work seamlessly?
